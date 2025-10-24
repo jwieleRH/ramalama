@@ -390,6 +390,7 @@ class Transport(TransportBase):
 
     def setup_container(self, args):
         name = self.get_container_name(args)
+        args.name = name
         self.base(args, name)
 
     def exec_model_in_container(self, cmd_args, args):

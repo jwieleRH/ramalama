@@ -122,6 +122,15 @@ dnf_install() {
   dnf -y clean all
 }
 
+apt_install() {
+  if [ "$containerfile" = "qaic" ]; then
+    apt-get -y update
+    apt-get -y install --no-install-recommends build-essential cmake git ca-certificates libssl-dev
+    apt-get -y clean
+    rm -rf /var/lib/apt/lists/*
+  fi
+}
+
 dnf_install_runtime_deps() {
   # ffmpeg-free disables patent-encumbered decoders (h264, hevc) and loads
   # Cisco's openh264 via dlopen; install_weak_deps=false skips it, so pull
@@ -295,6 +304,11 @@ configure_common_flags() {
   musa)
     common_flags+=("-DGGML_MUSA=ON" "-DCMAKE_EXE_LINKER_FLAGS=-Wl,--allow-shlib-undefined")
     ;;
+  qaic)
+    # No upstream GGML backend targets Qualcomm Cloud AI 100, so this is a
+    # plain CPU build. Acceleration happens via `--runtime vllm`, which uses
+    # Qualcomm's cloud_ai_inference_vllm image instead of this one.
+    ;;
   openvino)
     common_flags+=("-DGGML_OPENVINO=ON")
     ;;
@@ -392,6 +406,7 @@ main() {
   configure_common_flags
 
   available dnf && dnf_install
+  available apt-get && apt_install
 
   setup_build_env
 

@@ -22,6 +22,7 @@ if TYPE_CHECKING:
 import yaml
 
 import ramalama.amdkfd as amdkfd
+from ramalama.compat import NamedTemporaryFile
 from ramalama.logger import logger
 from ramalama.version import version
 
@@ -728,7 +729,30 @@ def check_mthreads() -> Optional[Literal["musa"]]:
     return None
 
 
-AccelType: TypeAlias = Literal["asahi", "cuda", "cann", "hip", "intel", "musa"]
+def check_qaic() -> Literal["qaic"] | None:
+    logger.info("checking for qaic driver")
+    with NamedTemporaryFile() as qaic_file:
+        command = ['/opt/qti-aic/tools/qaic-util', '--json', qaic_file.name]
+        try:
+            run_cmd(command, encoding="utf-8")
+        except (FileNotFoundError, subprocess.CalledProcessError) as e:
+            logger.debug(f"No qaic-util: {e}")
+            return None
+        try:
+            qti_json = json.load(qaic_file)
+            device_info = qti_json["device_info"]
+            # The Cloud AI driver and vllm_qaic expect the numeric qid (e.g. "0"),
+            # not the /dev/accel/accelN path qaic-util also reports.
+            qaic_devices = [str(device["qid"]) for device in device_info]
+        except (KeyError, json.JSONDecodeError) as e:
+            logger.warning(f"Unable to decode qaic device info: {e}")
+            return None
+
+    os.environ["QAIC_VISIBLE_DEVICES"] = ','.join(qaic_devices)
+    return "qaic"
+
+
+AccelType: TypeAlias = Literal["asahi", "cuda", "cann", "hip", "intel", "musa", "qaic"]
 
 
 @lru_cache(maxsize=1)
@@ -740,6 +764,7 @@ def get_accel() -> AccelType | Literal["none"]:
         check_rocm_amd,
         check_intel,
         check_mthreads,
+        check_qaic,
     )
     for check in checks:
         if result := check():
@@ -769,6 +794,7 @@ GPUEnvVar: TypeAlias = Literal[
     "HIP_VISIBLE_DEVICES",
     "INTEL_VISIBLE_DEVICES",
     "MUSA_VISIBLE_DEVICES",
+    "QAIC_VISIBLE_DEVICES",
 ]
 
 

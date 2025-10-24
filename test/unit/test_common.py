@@ -1,3 +1,4 @@
+import json
 import os
 import shutil
 import subprocess
@@ -21,6 +22,7 @@ from ramalama.common import (
     accel_image,
     check_intel,
     check_nvidia,
+    check_qaic,
     container_cuda_visible_devices,
     engine_cmd,
     ensure_image,
@@ -435,6 +437,59 @@ class TestCheckNvidia:
         assert check_nvidia() is None
 
 
+class TestCheckQaic:
+    def setup_method(self):
+        self.qaic_visible_devices = os.environ.pop("QAIC_VISIBLE_DEVICES", None)
+
+    def teardown_method(self):
+        os.environ.pop("QAIC_VISIBLE_DEVICES", None)
+        if self.qaic_visible_devices is not None:
+            os.environ["QAIC_VISIBLE_DEVICES"] = self.qaic_visible_devices
+
+    @staticmethod
+    def _write_json(payload):
+        def run_cmd(command, **kwargs):
+            with open(command[-1], "w") as f:
+                json.dump(payload, f)
+
+        return run_cmd
+
+    @patch("ramalama.common.run_cmd")
+    def test_check_qaic_success(self, mock_run_cmd):
+        mock_run_cmd.side_effect = self._write_json(
+            {"device_info": [{"qid": 0, "dev_link": "/dev/accel/accel0"}, {"qid": 1, "dev_link": "/dev/accel/accel1"}]}
+        )
+        assert check_qaic() == "qaic"
+        assert os.environ["QAIC_VISIBLE_DEVICES"] == "0,1"
+
+    @patch("ramalama.common.run_cmd")
+    def test_check_qaic_util_not_found(self, mock_run_cmd):
+        mock_run_cmd.side_effect = FileNotFoundError("qaic-util not found")
+        assert check_qaic() is None
+        assert "QAIC_VISIBLE_DEVICES" not in os.environ
+
+    @patch("ramalama.common.run_cmd")
+    def test_check_qaic_util_failure(self, mock_run_cmd):
+        mock_run_cmd.side_effect = subprocess.CalledProcessError(1, "qaic-util")
+        assert check_qaic() is None
+
+    @patch("ramalama.common.run_cmd")
+    def test_check_qaic_malformed_json(self, mock_run_cmd):
+        def run_cmd(command, **kwargs):
+            with open(command[-1], "w") as f:
+                f.write("not json")
+
+        mock_run_cmd.side_effect = run_cmd
+        assert check_qaic() is None
+        assert "QAIC_VISIBLE_DEVICES" not in os.environ
+
+    @patch("ramalama.common.run_cmd")
+    def test_check_qaic_missing_device_info_key(self, mock_run_cmd):
+        mock_run_cmd.side_effect = self._write_json({"unexpected": []})
+        assert check_qaic() is None
+        assert "QAIC_VISIBLE_DEVICES" not in os.environ
+
+
 class TestCheckIntelWindows:
     """Tests for _check_intel_windows() and check_intel() on Windows."""
 
@@ -497,6 +552,7 @@ class TestGetAccel:
         ("check_intel", "intel"),
         ("check_ascend", "cann"),
         ("check_asahi", "asahi"),
+        ("check_qaic", "qaic"),
     ]
 
     def setup_method(self):

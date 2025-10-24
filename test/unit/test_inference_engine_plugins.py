@@ -1,6 +1,7 @@
 """Unit tests for runtime plugins (llama.cpp, vllm, mlx)."""
 
 import argparse
+import os
 from subprocess import TimeoutExpired
 from typing import Optional
 from unittest.mock import MagicMock, Mock, patch
@@ -28,7 +29,7 @@ from ramalama.plugins.runtimes.inference.llama_cpp import (
     get_gpu_backend_preferences,
 )
 from ramalama.plugins.runtimes.inference.mlx import MlxConfig, MlxPlugin
-from ramalama.plugins.runtimes.inference.vllm import VllmPlugin
+from ramalama.plugins.runtimes.inference.vllm import VllmPlugin, _check_qaic_gguf_compat
 
 
 @pytest.fixture(autouse=True)
@@ -909,6 +910,14 @@ class TestVllmPlugin:
     def test_name(self):
         assert self.plugin.name == "vllm"
 
+    def test_service_ready_check_timeout_default(self):
+        with patch.dict(os.environ, {}, clear=True):
+            assert self.plugin.service_ready_check_timeout == 180
+
+    def test_service_ready_check_timeout_qaic(self):
+        with patch.dict(os.environ, {"QAIC_VISIBLE_DEVICES": "0"}, clear=True):
+            assert self.plugin.service_ready_check_timeout == 1800
+
     @patch("ramalama.plugins.runtimes.inference.vllm.New")
     def test_serve_in_container(self, mock_new):
         mock_model = make_transport_model()
@@ -921,6 +930,24 @@ class TestVllmPlugin:
         assert "--model" in cmd
         assert "--served-model-name" in cmd
         assert "--port" in cmd
+
+    @patch("ramalama.plugins.runtimes.inference.vllm.New")
+    def test_serve_passes_chat_template(self, mock_new):
+        mock_new.return_value = make_transport_model(chat_template_path="/mnt/models/chat_template")
+
+        ns = make_ns(container=True, MODEL="ollama://mymodel")
+        cmd = self.plugin.handle_subcommand("serve", ns)
+
+        assert cmd[cmd.index("--chat-template") + 1] == "/mnt/models/chat_template"
+
+    @patch("ramalama.plugins.runtimes.inference.vllm.New")
+    def test_serve_no_chat_template_flag_when_absent(self, mock_new):
+        mock_new.return_value = make_transport_model(chat_template_path=None)
+
+        ns = make_ns(container=True, MODEL="ollama://mymodel")
+        cmd = self.plugin.handle_subcommand("serve", ns)
+
+        assert "--chat-template" not in cmd
 
     def test_serve_nocontainer(self):
         ns = make_ns(container=False)
@@ -1011,6 +1038,13 @@ class TestVllmPlugin:
         image = self.plugin.get_container_image(config, "CUDA_VISIBLE_DEVICES")
         assert image == "docker.io/vllm/vllm-openai"
 
+    def test_get_container_image_qaic_fallback(self):
+        config = MagicMock()
+        config.images.get.side_effect = lambda key, default=None: default
+
+        image = self.plugin.get_container_image(config, "QAIC_VISIBLE_DEVICES")
+        assert image == "ghcr.io/qualcomm/cloud_ai_inference_vllm:1.23.2.0"
+
     def test_get_container_image_no_gpu(self):
         from unittest.mock import patch
 
@@ -1037,6 +1071,48 @@ class TestVllmPlugin:
         ns = make_rag_gen_ns()
         with pytest.raises(NotImplementedError):
             self.plugin.handle_subcommand("rag", ns)
+
+
+class TestQaicGgufCompat:
+    """Qualcomm's cloud_ai_inference_vllm image rejects GGUF models at vLLM startup;
+    _check_qaic_gguf_compat should catch that up front instead."""
+
+    @staticmethod
+    def _model(gguf_files=(), safetensor_files=()):
+        model = MagicMock()
+        model.model = "smollm:135m"
+        ref_file = MagicMock()
+        ref_file.model_files = list(gguf_files)
+        ref_file.safetensor_model_files = list(safetensor_files)
+        model.model_store.get_ref_file.return_value = ref_file
+        return model
+
+    def test_no_qaic_device_skips_check(self):
+        with patch.dict(os.environ, {}, clear=True):
+            _check_qaic_gguf_compat(self._model(gguf_files=["smollm.gguf"]))
+
+    def test_gguf_model_raises_on_qaic(self):
+        with patch.dict(os.environ, {"QAIC_VISIBLE_DEVICES": "/dev/accel/accel0"}, clear=True):
+            with pytest.raises(ValueError, match="GGUF model"):
+                _check_qaic_gguf_compat(self._model(gguf_files=["smollm.gguf"]))
+
+    def test_safetensor_model_allowed_on_qaic(self):
+        with patch.dict(os.environ, {"QAIC_VISIBLE_DEVICES": "/dev/accel/accel0"}, clear=True):
+            _check_qaic_gguf_compat(self._model(safetensor_files=["model.safetensors"]))
+
+    def test_unresolvable_model_store_skips_check(self):
+        model = MagicMock()
+        model.model_store.get_ref_file.side_effect = AttributeError("no model_store")
+        with patch.dict(os.environ, {"QAIC_VISIBLE_DEVICES": "/dev/accel/accel0"}, clear=True):
+            _check_qaic_gguf_compat(model)
+
+    @patch("ramalama.plugins.runtimes.inference.vllm.New")
+    def test_serve_raises_for_gguf_model_on_qaic(self, mock_new):
+        mock_new.return_value = self._model(gguf_files=["smollm.gguf"])
+        ns = make_ns(container=True, MODEL="ollama://smollm")
+        with patch.dict(os.environ, {"QAIC_VISIBLE_DEVICES": "/dev/accel/accel0"}, clear=True):
+            with pytest.raises(ValueError, match="GGUF model"):
+                VllmPlugin().handle_subcommand("serve", ns)
 
 
 class TestMlxConfig:
@@ -1529,6 +1605,8 @@ backend = "{backend}"
         ("INTEL_VISIBLE_DEVICES", "auto", "docker.io/intel/vllm:latest"),
         ("INTEL_VISIBLE_DEVICES", "vulkan", "docker.io/intel/vllm:latest"),
         ("INTEL_VISIBLE_DEVICES", "sycl", "docker.io/intel/vllm:latest"),
+        # Qualcomm Cloud AI 100: vLLM uses Qualcomm's own image
+        ("QAIC_VISIBLE_DEVICES", "auto", "ghcr.io/qualcomm/cloud_ai_inference_vllm:1.23.2.0"),
     ],
 )
 def test_vllm_backend_image_selection(gpu_env: str, backend: str, expected_image: str, monkeypatch):
@@ -1604,6 +1682,7 @@ backend = "cuda"
         ("ASAHI_VISIBLE_DEVICES", ["auto", "vulkan"]),  # Asahi
         ("ASCEND_VISIBLE_DEVICES", ["auto", "cann"]),  # Ascend
         ("MUSA_VISIBLE_DEVICES", ["auto", "musa"]),  # MUSA
+        ("QAIC_VISIBLE_DEVICES", ["auto", "vulkan"]),  # Qaic: no llama.cpp backend, falls back like no GPU
         (None, ["auto", "vulkan"]),  # No GPU
     ],
 )

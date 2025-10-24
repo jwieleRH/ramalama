@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 from http.client import HTTPConnection
 from typing import Any, Optional
 
@@ -18,7 +19,38 @@ _VLLM_IMAGES: dict[str, str] = {
     "CUDA_VISIBLE_DEVICES": "docker.io/vllm/vllm-openai",
     "HIP_VISIBLE_DEVICES": "docker.io/vllm/vllm-openai-rocm",
     "INTEL_VISIBLE_DEVICES": "docker.io/intel/vllm",
+    "QAIC_VISIBLE_DEVICES": "ghcr.io/qualcomm/cloud_ai_inference_vllm:1.23.2.0",
 }
+
+# A cold start on Cloud AI 100 ahead-of-time compiles the model to a QPC via
+# QEfficient before vLLM can serve it; that alone took ~210s for a 135M model
+# in testing, well past the base 180s default, with larger models taking
+# longer still.
+_QAIC_SERVICE_READY_TIMEOUT = 1800
+
+
+def _check_qaic_gguf_compat(model: Any) -> None:
+    """Qualcomm's cloud_ai_inference_vllm image rejects GGUF models at startup
+    (ModelConfig validation: "gguf quantization is currently not supported in
+    qaic"), after the container is already running. Catch that up front with a
+    clear error instead of a crash loop.
+    """
+    if "QAIC_VISIBLE_DEVICES" not in os.environ:
+        return
+
+    try:
+        ref_file = model.model_store.get_ref_file(model.model_tag)
+    except Exception:
+        return  # not a locally-stored model (e.g. OCI, API transport); can't tell, so don't block it
+
+    if ref_file is None or ref_file.safetensor_model_files or not ref_file.model_files:
+        return
+
+    raise ValueError(
+        f"model '{model.model}' is a GGUF model, which Qualcomm Cloud AI 100's vLLM image "
+        "does not support. Use a non-GGUF (safetensors) model instead, e.g. a huggingface:// "
+        "reference that resolves to safetensors rather than GGUF."
+    )
 
 
 class VllmPlugin(ContainerizedInferenceRuntimePlugin):
@@ -41,9 +73,13 @@ class VllmPlugin(ContainerizedInferenceRuntimePlugin):
             cmd += ["python3", "-m", "vllm.entrypoints.openai.api_server"]
 
         if model is not None:
+            _check_qaic_gguf_compat(model)
             model_path = model._get_entry_model_path(is_container, should_generate, dry_run)
             cmd += ["--model", model_path]
             cmd += ["--served-model-name", model.model_alias]
+            chat_template_path = model._get_chat_template_path(is_container, should_generate, dry_run)
+            if chat_template_path:
+                cmd += ["--chat-template", str(chat_template_path)]
 
         ctx_size = getattr(args, 'ctx_size', None)
         if ctx_size:
@@ -109,6 +145,12 @@ class VllmPlugin(ContainerizedInferenceRuntimePlugin):
                 return image
 
         return config.images.get("VLLM") or _VLLM_DEFAULT_IMAGE
+
+    @property
+    def service_ready_check_timeout(self) -> int:
+        if "QAIC_VISIBLE_DEVICES" in os.environ:
+            return _QAIC_SERVICE_READY_TIMEOUT
+        return super().service_ready_check_timeout
 
     def service_ready_check(self, conn: HTTPConnection, args: Any, model_name: Optional[str] = None) -> bool:
         conn.request("GET", "/ping")

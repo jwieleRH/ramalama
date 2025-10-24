@@ -131,7 +131,7 @@ class BaseEngine(ABC):
 
         wsl_devices_added = False
         for k, v in env_vars.items():
-            # Special case for Cuda
+            # Special cases
             if k == "CUDA_VISIBLE_DEVICES":
                 # Pass in only the GPUs the user selected rather than all of
                 # them plus CUDA_VISIBLE_DEVICES to filter with: the Vulkan
@@ -163,6 +163,8 @@ class BaseEngine(ABC):
                     self.exec_args += ["--device", "/dev/dxg"]
                     self.exec_args += ["--mount", "type=bind,src=/usr/lib/wsl,dst=/usr/lib/wsl"]
                     wsl_devices_added = True
+            elif k == "QAIC_VISIBLE_DEVICES":
+                self.exec_args += ["--group-add", "keep-groups"]
 
             self.exec_args += ["-e", f"{k}={v}"]
 
