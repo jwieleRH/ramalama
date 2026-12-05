@@ -518,3 +518,35 @@ class TestOCIModelSetupMountsDocker:
         # Verify mount command was added
         expected_mount = f"--mount=type=volume,src={mock_volume_name},dst={MNT_DIR},readonly"
         mock_docker_engine.add.assert_called_once_with([expected_mount])
+
+
+class TestSetupContainerName:
+    """Test that args.name contains the container name; otherwise
+    "Error: must specify a container name" will obscure the actual
+    error, such as a timeout in wait_for_healthy.
+
+    """
+
+    @pytest.fixture
+    def oci_model(self, force_oci_image):
+        return OCI("test-registry.io/test-model:latest", "/tmp/store", "podman")
+
+    def test_setup_container_records_generated_name(self, oci_model, monkeypatch):
+        mock_engine = Mock()
+        monkeypatch.setattr(oci_model, "new_engine", lambda args: mock_engine)
+        args = Namespace(name=None, subcommand="serve")
+
+        oci_model.setup_container(args)
+
+        assert args.name
+        added = [call.args[0] for call in mock_engine.add.call_args_list]
+        assert ["--label", "ai.ramalama", "--name", args.name, "--env=HOME=/tmp", "--init"] in added
+
+    def test_setup_container_honors_explicit_name(self, oci_model, monkeypatch):
+        mock_engine = Mock()
+        monkeypatch.setattr(oci_model, "new_engine", lambda args: mock_engine)
+        args = Namespace(name="my-container", subcommand="serve")
+
+        oci_model.setup_container(args)
+
+        assert args.name == "my-container"
